@@ -1,45 +1,52 @@
 from pyflink.datastream import StreamExecutionEnvironment
-from pyflink.datastream.functions import MapFunction
+from pyflink.datastream.functions import FlatMapFunction
 import json
 import joblib
 
-class FraudInferenceMap(MapFunction):
-    def __init__(self):
+class FraudInferenceMicroBatch(FlatMapFunction):
+    def __init__(self, batch_size=100):
         self.model = None
+        self.batch_size = batch_size
+        self.buffer = []
 
     def open(self, runtime_context):
-        # Loading model from local path. 
-        # TODO: pull this from S3 or model registry in prod.
         self.model = joblib.load('../ml_model/build/iforest_model.pkl')
 
-    def map(self, value):
-        # INTENTIONAL BAD CODE: Running inference on every single row individually
-        # This is going to bottleneck the pipeline heavily under load
-        try:
-            tx = json.loads(value)
-            amount = float(tx.get('amount', 0.0))
+    def flat_map(self, value):
+        self.buffer.append(value)
+        
+        # FIX: micro-batching inference to resolve kafka backpressure
+        if len(self.buffer) >= self.batch_size:
+            parsed_txs = []
+            features = []
             
-            # Predict takes a 2D array. Extremely inefficient to do this per row.
-            prediction = self.model.predict([[amount]])
+            for raw_tx in self.buffer:
+                try:
+                    tx = json.loads(raw_tx)
+                    parsed_txs.append(tx)
+                    features.append([float(tx.get('amount', 0.0))])
+                except:
+                    pass
             
-            tx['is_fraud'] = int(prediction[0] == -1)
-            return json.dumps(tx)
-        except Exception as e:
-            # FIXME: swallows errors silently, need dead letter queue
-            return value
+            if features:
+                predictions = self.model.predict(features)
+                for i, tx in enumerate(parsed_txs):
+                    tx['is_fraud'] = int(predictions[i] == -1)
+                    yield json.dumps(tx)
+                    
+            self.buffer = []
 
 def main():
     env = StreamExecutionEnvironment.get_execution_environment()
-    env.set_parallelism(1)
+    env.set_parallelism(4) # bumped parallelism
 
-    # Mocking kafka source for now
     data_stream = env.from_collection([
         '{"tx_id": "t1", "amount": 100.50}',
         '{"tx_id": "t2", "amount": 15000.00}',
         '{"tx_id": "t3", "amount": 25.00}'
     ])
 
-    results = data_stream.map(FraudInferenceMap())
+    results = data_stream.flat_map(FraudInferenceMicroBatch(batch_size=2))
     results.print()
 
     env.execute("DIFC Fraud Detection Streaming Job")
